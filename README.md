@@ -1,205 +1,184 @@
-# Modular Monolith E-Commerce Architecture
+# Modular Monolith E-Commerce
 
-An e-commerce platform built on a **Modular Monolith** architecture using **.NET 9**. The project demonstrates how to achieve high cohesion and low coupling by isolating features into independent modules while maintaining the simplicity of a single deployment unit. Modular communication is handled via an **In-Memory Event Bus**, the **Outbox Pattern**, and the **Inbox Pattern**, ensuring strict data consistency and at-least-once delivery without requiring external message brokers.
+A .NET 9 e-commerce platform that is deployed as a single ASP.NET Core process and internally split into isolated modules. Modules never reference each other. They exchange facts through a process-local event bus, with Outbox and Inbox persistence guaranteeing at-least-once delivery and idempotent consumption.
 
----
+## Highlights
 
-## 🏗️ Architecture & Key Concepts
+- **Modular monolith** — Payment, Loyalty, and Notification live in the same host with independent `DbContext` instances and PostgreSQL schemas.
+- **In-memory event bus** — `System.Threading.Channels` with bounded backpressure and parallel handler execution.
+- **Outbox / Inbox** — publisher and consumer dual-write problems are solved without an external broker.
+- **Observability** — OpenTelemetry traces exported to Jaeger, including inbox dispatch spans linked via W3C `traceparent`.
 
-### 1. Modular Monolith
-The application is deployed as a single ASP.NET Core process, but internally divided into strictly isolated modules (`Payment`, `Loyalty`, `Notification`).
-* **Database per Module:** Each module has its own `DbContext` and PostgreSQL schema (e.g., `payment.Payments`, `loyalty.UserPoints`).
-* **No Direct References:** Modules do not reference each other directly. They only communicate through shared events.
+## Architecture
 
-### 2. In-Memory Event Bus
-Instead of a heavy message broker, this project utilizes `System.Threading.Channels` to build a high-performance, process-bound event bus.
-* Built-in backpressure handling (Bounded Channels).
-* Parallel processing for multiple event handlers using `Task.WhenAll`.
-* Easy transition to RabbitMQ or Kafka by swapping the `IEventBus` implementation.
+The host (`src/ModularMonolith`) is the composition root. It registers modules, the event bus, telemetry, health checks, and Swagger. Each module owns its domain, application, infrastructure, and HTTP surface.
 
-### 3. Outbox Pattern
-To solve the dual-write problem on the **publisher side**, the **Outbox Pattern** is implemented.
-1. The domain event is saved as an `OutboxMessage` in the **same transaction** as the business entity changes.
-2. A background service (`OutboxProcessorService`) periodically polls the database and publishes pending messages to the In-Memory Event Bus.
-3. Guarantees *At-Least-Once* delivery for domain events.
+```
+src/
+├── ModularMonolith/                 Host API and composition root
+├── Modules/
+│   ├── Payment/                     Checkout; publishes PaymentSucceededEvent
+│   ├── Loyalty/                     Points; inbox-consumes payments; publishes PointsAddedEvent
+│   └── Notification/                Transactional email via MailKit
+└── Shared/
+    ├── SharedBus/                   Event contracts, Outbox/Inbox entities
+    ├── SharedInfrastructure/        Event bus, processors, telemetry
+    └── SharedKernel/                Shared result and HTTP helpers
+```
 
-### 4. Inbox Pattern
-To solve the dual-write problem on the **consumer side** (receiving an event and persisting its effects atomically), the **Inbox Pattern** is implemented.
+Isolation rules:
 
-#### How It Works
-1. When the In-Memory Event Bus delivers an event to a subscriber module, `InboxSaverWrapper` intercepts it and persists the raw event as an `InboxMessage` in the **consuming module's own database schema**.
-2. `InboxProcessorService` (a background service, one per module `DbContext`) polls pending `InboxMessage` rows and dispatches them to the real `IEventHandler` implementation.
-3. Idempotency is guaranteed via a **UNIQUE constraint** on `InboxMessage.Id` (= `Event.Id`). Duplicate events are silently skipped.
+1. No project references between modules.
+2. Communication only through events in `SharedBus`.
+3. One `DbContext` and schema per module that persists data.
+4. Namespaces stay inside the owning module.
 
-#### Retry & Dead Letter
-* Failed handlers are **retried up to 3 times** (configurable via `MaxRetries`).
-* Messages that exceed `MaxRetries` are flagged as **dead letters** and logged at `CRITICAL` level for manual intervention.
+### Database
 
-#### OpenTelemetry Tracing
-Each inbox dispatch creates a child span (`inbox.dispatch {EventType}`) linked to the original W3C `traceparent` stored in `InboxMessage.TraceContext`, preserving the full distributed trace across module boundaries.
+One PostgreSQL database (`modular_monolith_db`) is shared. Schema isolation keeps tables private:
 
-#### Key Classes
+| Module | Schema | Tables |
+|--------|--------|--------|
+| Payment | `payment` | `Payments`, Outbox |
+| Loyalty | `loyalty` | `UserPoints`, Outbox, Inbox |
 
-| Class | Role |
-|---|---|
-| `InboxMessage` | Entity — persisted in the consuming module's schema. Holds payload, retry count, error, and W3C trace context. |
-| `InboxSaverWrapper<TEvent, TDbContext>` | `IEventHandlerWrapper` — intercepts the event bus and writes to the inbox table. Handles concurrent deduplication. |
-| `InboxProcessorService<TDbContext>` | `BackgroundService` — polls and dispatches inbox messages in batches of 20, every 5 seconds. |
-| `InboxHandlerWrapper<TEvent>` | `IInboxHandlerWrapper` — wraps the real `IEventHandler` so it is only called by `InboxProcessorService`. |
+### Module map
 
-#### Registration (per module)
+| Module | Responsibility | Listens | Publishes | Persistence |
+|--------|----------------|---------|-----------|-------------|
+| Payment | Checkout (`POST /api/payment/process`), MediatR + FluentValidation | — | `PaymentSucceededEvent` | `payment` |
+| Loyalty | 1 point per 10 TL; inbox processing | `PaymentSucceededEvent` | `PointsAddedEvent` | `loyalty` |
+| Notification | SMTP email (MailKit) | `PaymentSucceededEvent`, `PointsAddedEvent` | `EmailSentEvent` | none |
+
+## Messaging
+
+### In-memory event bus
+
+`InMemoryEventBus` writes to a bounded `Channel<IEvent>`. `PublishAsync` is non-blocking. `EventBusBackgroundService` reads the channel, opens a DI scope per event, and runs all `IEventHandler<T>` implementations with `Task.WhenAll`. Handler failures are isolated and logged.
+
+The `IEventBus` abstraction is the swap point for RabbitMQ or Kafka later; application code stays unchanged.
+
+### Outbox (publisher)
+
+1. The domain change and an `OutboxMessage` are saved in the same database transaction.
+2. `OutboxProcessorService` polls pending rows and publishes them to the bus.
+3. Delivery is at-least-once.
+
+### Inbox (consumer)
+
+1. `InboxSaverWrapper` persists the raw event as an `InboxMessage` in the consuming module’s schema.
+2. `InboxProcessorService` (one per module `DbContext`) polls batches of 20 every 5 seconds and dispatches to the real handler.
+3. `InboxMessage.Id` (`= Event.Id`) has a unique constraint; duplicates are skipped.
+4. Failed handlers retry up to three times (`MaxRetries`). Exhausted messages become dead letters and are logged at critical level.
+5. Each dispatch opens a child span `inbox.dispatch {EventType}` using the stored W3C trace context.
+
+Registration example (Loyalty):
+
 ```csharp
-// In LoyaltyModule.cs
 services.AddInboxEventHandler<PaymentSucceededEvent, PaymentSucceededEventHandler, LoyaltyDbContext>();
 services.AddInbox<LoyaltyDbContext>();
 ```
 
----
-
-## 📦 Project Structure & Modules
-
-```
-src/
-├── ModularMonolith/                # Main Host Application (API & Composition Root)
-│   └── Program.cs                  # Registers modules & Swagger
-├── Modules/                        # Isolated Domain Modules
-│   ├── Payment/                    # Handles payments (schema: payment) -> Publishes: PaymentSucceededEvent
-│   ├── Loyalty/                    # Manages points (schema: loyalty) -> Listens: Payment; Publishes: PointsAdded
-│   └── Notification/               # Sends emails -> Listens: Payment, Loyalty
-└── Shared/                         # Shared Packages & Contracts
-    ├── SharedBus/                  # Outbox/Inbox entities and event interfaces
-    ├── SharedInfrastructure/       # EventBus, Outbox & Inbox background services
-    └── SharedKernel/               # Common abstractions
-```
-
-### Module Responsibilities
-
-| Module | Description | Listens To | Publishes | Database Schema |
-|--------|-------------|------------|-----------|-----------------|
-| **Payment** | Handles checkout and payment processes using MediatR & FluentValidation. | — | `PaymentSucceededEvent` | `payment` |
-| **Loyalty** | Awards points based on successful payments (1 pt per 10 TL). Uses **Inbox Pattern** for idempotent processing. | `PaymentSucceededEvent` | `PointsAddedEvent` | `loyalty` |
-| **Notification** | Sends transactional emails (MailKit) upon successful payments and points earned. | `PaymentSucceededEvent`, `PointsAddedEvent` | `EmailSentEvent` | *None* |
-
----
-
-## 🛠️ Technology Stack
-
-* **Framework:** .NET 9 (ASP.NET Core Minimal APIs)
-* **Database:** PostgreSQL 16 (Entity Framework Core 9)
-* **Architecture Patterns:** Modular Monolith, CQRS, Outbox Pattern, Inbox Pattern, Event-Driven
-* **Libraries:** MediatR, FluentValidation, MailKit
-* **Observability:** OpenTelemetry & Jaeger
-* **Infrastructure:** Docker, Docker Compose, Kubernetes (Docker Desktop), ArgoCD (GitOps)
-
----
-
-## 🚀 Getting Started
-
-### Prerequisites
-* [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)
-* [Docker Desktop](https://www.docker.com/products/docker-desktop)
-
-### Option A — Docker Compose (Local Development)
-
-#### 1. Start Infrastructure
-```bash
-docker-compose up -d
-```
-* **PostgreSQL:** `localhost:5492`
-* **pgAdmin:** `http://localhost:8090` (admin@admin.com / admin)
-* **Jaeger UI:** `http://localhost:16686`
-
-#### 2. Run the Application
-```bash
-cd src/ModularMonolith
-dotnet run
-```
-The application automatically applies all EF Core migrations on startup.
-
-#### 3. Explore the API
-* **Swagger:** `https://localhost:5001/swagger`
-
----
-
-### Option B — Kubernetes + ArgoCD (GitOps)
-
-The project ships with a full GitOps pipeline using ArgoCD on Docker Desktop Kubernetes.
-
-#### 1. Install ArgoCD
-```bash
-kubectl create namespace argocd
-kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
-kubectl wait --for=condition=available --timeout=180s deployment/argocd-server -n argocd
-```
-
-#### 2. Expose ArgoCD UI
-```bash
-kubectl patch svc argocd-server -n argocd -p '{"spec":{"type":"NodePort","ports":[{"name":"http","port":80,"targetPort":8080,"nodePort":31312}]}}'
-```
-* **ArgoCD UI:** `http://localhost:31312`  (user: `admin`)
-
-#### 3. Build Docker Image
-```bash
-docker build -f src/ModularMonolith/Dockerfile -t modular-monolith:latest .
-```
-
-#### 4. Apply Manifests
-```bash
-kubectl apply -f k8s/namespace.yaml
-kubectl apply -f k8s/
-kubectl apply -f k8s/argocd/
-```
-
-#### 5. Access the Application
-* **API / Swagger:** `http://localhost:30080`
-* **Jaeger:** `kubectl port-forward svc/modular-monolith-jaeger 16686:16686 -n modular-monolith-system`
-
-> After initial setup, any `git push` to the `k8s/` directory automatically triggers ArgoCD sync (Automated + SelfHeal policy).
-
----
-
-## 📝 Full Event Flow (Payment → Loyalty with Inbox Pattern)
+### Event flow
 
 ```
 Client  POST /api/payment/process
           │
           ▼
-  [Payment Module]
-    1. Save Payment record  ─┐
-    2. Save OutboxMessage   ─┘  (same DB transaction → no dual-write)
+  Payment module
+    1. Persist Payment
+    2. Persist OutboxMessage          same transaction
           │
           ▼
-  [OutboxProcessorService]   (polls every 5 s)
-    3. Read OutboxMessage → publish to InMemoryEventBus
+  OutboxProcessorService              poll ~5s
+    3. Publish to InMemoryEventBus
           │
           ▼
-  [EventBusBackgroundService]
-    4. Dispatch to all subscribers in parallel
+  EventBusBackgroundService
+    4. Dispatch subscribers in parallel
           │
      ┌────┴──────────────────────┐
      ▼                           ▼
-  [InboxSaverWrapper]       [Notification Handler]
-   (Loyalty module)           sends email directly
+  InboxSaverWrapper          Notification handler
+  (Loyalty)                  send payment email
     5. Write InboxMessage
-       to loyalty schema
           │
           ▼
-  [InboxProcessorService]   (polls every 5 s)
-    6. Read InboxMessage → call PaymentSucceededEventHandler
-    7. Save UserPoints + PointsAddedEvent OutboxMessage
-    8. Mark InboxMessage.ProcessedAt = now
+  InboxProcessorService               poll ~5s
+    6. Handle PaymentSucceededEvent
+    7. Persist UserPoints + Outbox (PointsAddedEvent)
+    8. Mark inbox processed
           │
           ▼
-  (cycle continues: PointsAddedEvent → Notification inbox...)
+  PointsAddedEvent → Notification
 ```
 
-**Key guarantees:**
-* **At-Least-Once** delivery — Outbox ensures publish, Inbox ensures consume
-* **Idempotency** — `InboxMessage.Id` UNIQUE constraint prevents duplicate processing
-* **Retry** — up to 3 attempts per failed message
-* **Dead Letter** — messages exceeding retry limit logged at `CRITICAL` level
+| Event | Publisher | Consumers |
+|-------|-----------|-----------|
+| `PaymentSucceededEvent` | Payment | Loyalty, Notification |
+| `PointsAddedEvent` | Loyalty | Notification |
+| `EmailSentEvent` | Notification | audit / log |
 
----
+## Stack
 
-## 📧 Email Configuration
-Configure SMTP credentials in `appsettings.json` under the `EmailSettings` node to enable MailKit email dispatch.
+| Area | Choice |
+|------|--------|
+| Runtime | .NET 9, ASP.NET Core Minimal APIs |
+| Data | PostgreSQL 16, EF Core 9, Npgsql |
+| Patterns | Modular monolith, CQRS, Outbox, Inbox |
+| Libraries | MediatR, FluentValidation, MailKit |
+| Telemetry | OpenTelemetry → Jaeger |
+| Packaging | Docker, Docker Compose |
+
+## Getting started
+
+### Prerequisites
+
+- [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)
+- [Docker Desktop](https://www.docker.com/products/docker-desktop)
+
+### Infrastructure
+
+Compose expects environment variables for ports and credentials (`APP_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_PORT`, `PGADMIN_EMAIL`, `PGADMIN_PASSWORD`, `PGADMIN_PORT`, `JAEGER_UI_PORT`, `JAEGER_OTLP_GRPC_PORT`, `JAEGER_OTLP_HTTP_PORT`). Provide them in a `.env` file next to `docker-compose.yml`, then:
+
+```bash
+docker-compose up -d
+```
+
+Typical local mappings (must match `appsettings.json`):
+
+| Service | Default |
+|---------|---------|
+| PostgreSQL | `localhost:5492` |
+| pgAdmin | `http://localhost:8090` |
+| Jaeger UI | `http://localhost:16686` |
+| OTLP gRPC | `localhost:4317` |
+
+### Application
+
+```bash
+cd src/ModularMonolith
+dotnet run
+```
+
+EF Core migrations run on startup.
+
+| Surface | URL |
+|---------|-----|
+| Swagger UI | `http://localhost:5000` (route prefix is empty) |
+| HTTPS | `https://localhost:5001` |
+| Live health | `/healthz/live` |
+| Ready health | `/healthz/ready` |
+
+### API
+
+- `POST /api/payment/process` — process a payment
+- `GET /api/loyalty/points/{userId}` — read loyalty points
+
+### Email
+
+SMTP is configured under the `Email` section in `src/ModularMonolith/appsettings.json` (`Host`, `Port`, `FromEmail`, `Password`, `EnableSsl`).
+
+### Docker image (CI)
+
+Pushes to `master` build and publish the image defined in `src/ModularMonolith/Dockerfile` via `.github/workflows/main.yml`.
